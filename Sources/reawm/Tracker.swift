@@ -24,8 +24,10 @@ final class Tracker {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.watch(app, fresh: true) }
         }
         nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
-            guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            self?.unwatch(app.processIdentifier)
+            guard let self, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
+            if app.processIdentifier > 0 { unwatch(app.processIdentifier); return }
+            // an app macOS lost the pid of (see Apps): stop watching whichever process is gone
+            for pid in Array(appEls.keys) where kill(pid, 0) != 0 && errno == ESRCH { unwatch(pid) }
         }
         for app in NSWorkspace.shared.runningApplications { watch(app) }
         live = true
@@ -36,8 +38,14 @@ final class Tracker {
     // fresh: the app just launched, so its windows are new ones. false when it didn't answer.
     @discardableResult
     func watch(_ app: NSRunningApplication, fresh: Bool = false) -> Bool {
-        let pid = app.processIdentifier
-        guard app.activationPolicy == .regular, pid != getpid(), observers[pid] == nil else { return false }
+        guard app.activationPolicy == .regular, app.processIdentifier > 0 else { return false }
+        return watch(pid: app.processIdentifier, fresh: fresh)
+    }
+
+    // by the pid the window list gives, which is right even when macOS lost the app's (see Apps)
+    @discardableResult
+    func watch(pid: pid_t, fresh: Bool = false) -> Bool {
+        guard pid > 0, pid != getpid(), observers[pid] == nil else { return false }
         let el = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(el, 1)
         var obs: AXObserver?
@@ -91,7 +99,12 @@ final class Tracker {
         lastLook[pid] = Date()
         // a window we only notice now is one that just showed up, so it floats like any new window
         let answered: Bool
-        if observers[pid] == nil, let app = NSRunningApplication(processIdentifier: pid) { answered = watch(app, fresh: true) } else { answered = scan(pid, fresh: true) }
+        if observers[pid] == nil, let app = Apps.app(pid) {
+            // macOS's copy of an app it lost the pid of has none to watch: the window list's pid is the real one
+            answered = app.processIdentifier > 0 ? watch(app, fresh: true) : app.activationPolicy == .regular && watch(pid: pid, fresh: true)
+        } else {
+            answered = scan(pid, fresh: true)
+        }
         lookWait[pid] = answered ? 3 : min(wait * 4, 600)
     }
 
@@ -99,7 +112,7 @@ final class Tracker {
     func add(_ el: AXUIElement, pid: pid_t, created: Bool = false) -> Win? {
         guard let id = el.winID else { return nil }
         if let w = wins[id] { return w }
-        let bundle = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier ?? ""
+        let bundle = Apps.app(pid)?.bundleIdentifier ?? ""
         let w = Win(id: id, el: el, pid: pid, bundle: bundle)
         guard w.manageable else { return nil }
         w.resizable = w.sizeSettable

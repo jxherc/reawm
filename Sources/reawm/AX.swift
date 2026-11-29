@@ -38,6 +38,35 @@ extension AXUIElement {
     }
 }
 
+// macOS can list a running app without its process id: Discord relaunches itself after an
+// update outside the normal launch path, and its NSRunningApplication then has pid -1, so
+// looking it up by pid finds nothing. the window list's owner pid is right, so go by that.
+enum Apps {
+    static func app(_ pid: pid_t) -> NSRunningApplication? {
+        if let a = NSRunningApplication(processIdentifier: pid) { return a }
+        guard let path = exe(pid) else { return nil }
+        return NSWorkspace.shared.runningApplications.first { $0.processIdentifier <= 0 && $0.executableURL?.path == path }
+    }
+
+    // the real pid of an app macOS hands us (in a notification, as the front app): the
+    // process with windows that runs its executable
+    static func pid(_ a: NSRunningApplication?) -> pid_t? {
+        guard let a else { return nil }
+        if a.processIdentifier > 0 { return a.processIdentifier }
+        guard let path = a.executableURL?.path,
+              let info = CGWindowListCopyWindowInfo([.optionAll], kCGNullWindowID) as? [[String: Any]] else { return nil }
+        return Set(info.compactMap { $0[kCGWindowOwnerPID as String] as? pid_t }).first { exe($0) == path }
+    }
+
+    static func exe(_ pid: pid_t) -> String? {
+        var buf = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        guard pid > 0, proc_pidpath(pid, &buf, UInt32(buf.count)) > 0 else { return nil }
+        return String(cString: buf)
+    }
+
+    static var front: pid_t? { pid(NSWorkspace.shared.frontmostApplication) }
+}
+
 // one real window of another app
 final class Win {
     let id: WinID
@@ -57,7 +86,7 @@ final class Win {
         self.bundle = bundle
     }
 
-    var app: NSRunningApplication? { NSRunningApplication(processIdentifier: pid) }
+    var app: NSRunningApplication? { Apps.app(pid) }
     var title: String { el.get(kAXTitleAttribute) ?? "" }
     var minimized: Bool { el.get(kAXMinimizedAttribute) ?? false }
     var fullscreen: Bool { el.get("AXFullScreen") ?? false }
@@ -91,7 +120,12 @@ final class Win {
 
     func focus() {
         raise()
-        app?.activate()
+        // an app macOS lost the pid of can't be activated through its NSRunningApplication
+        if NSRunningApplication(processIdentifier: pid) != nil {
+            app?.activate()
+        } else {
+            AXUIElementCreateApplication(pid).set(kAXFrontmostAttribute, kCFBooleanTrue)
+        }
     }
 
     func close() {

@@ -102,15 +102,15 @@ final class WM {
         }
         nc.addObserver(forName: NSWorkspace.didHideApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            MainActor.assumeIsolated { self?.hidden(app.processIdentifier) }
+            MainActor.assumeIsolated { if let pid = Apps.pid(app) { self?.hidden(pid) } }
         }
         nc.addObserver(forName: NSWorkspace.didUnhideApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            MainActor.assumeIsolated { self?.unhidden(app.processIdentifier) }
+            MainActor.assumeIsolated { if let pid = Apps.pid(app) { self?.unhidden(pid) } }
         }
         nc.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            MainActor.assumeIsolated { self?.activated(app.processIdentifier) }
+            MainActor.assumeIsolated { if let pid = Apps.pid(app) { self?.activated(pid) } }
         }
         // displays plugged in or out, or waking: give macOS a moment to move windows first
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
@@ -162,7 +162,7 @@ final class WM {
             // focus when we move their windows, and following that flips tabs back and forth.
             // the focus report can beat the activation, so look again a moment later.
             guard Date() >= quietUntil else { return }
-            if NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid {
+            if Apps.front == w.pid {
                 switchTo(w.id, in: g, focus: false)
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) { [weak self] in self?.follow(app: w.pid) }
@@ -279,7 +279,7 @@ final class WM {
         guard !Settings.paused else { return }
         note("macOS is done moving windows, putting the bars back")
         tracker.rescan()
-        if let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier { follow(app: pid) }
+        if let pid = Apps.front { follow(app: pid) }
         displaysChanged()
         glueAll()
         adoptAll()
@@ -344,7 +344,7 @@ final class WM {
     // bring the front app's window into view
     func follow(app pid: pid_t) {
         guard !Settings.paused, !held, tear == nil, !windowDrag, Date() >= quietUntil,
-              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
+              Apps.front == pid else { return }
         let el: AXUIElement? = AXUIElementCreateApplication(pid).get(kAXFocusedWindowAttribute)
         var w = el.flatMap { tracker.win(for: $0, pid: pid) }
         if let f = w, groups.group(of: f.id) == nil { return }   // it's showing a window of its own
@@ -408,7 +408,7 @@ final class WM {
         guard tear == nil, let f, visible(f), Date() >= quietUntil, let w = tracker.wins[id], !w.fullscreen,
               !parked.contains(id) || Date().timeIntervalSince(parkedAt[id] ?? .distantPast) > 1,
               w.frame.map(visible) ?? false else { return }
-        if NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid {
+        if Apps.front == w.pid {
             note("hidden tab \(id) came back on screen, showing it")
             // at the bar's size: an app restores a window leaving full screen to a size of its own
             switchTo(id, in: g, focus: false, at: frames[g.id])
@@ -503,6 +503,7 @@ final class WM {
     private var lastLook: NSAppearance.Name?
     private var lastGroup: UUID?   // the bar you last switched in
     private var missingSince: [UUID: Date] = [:]   // when a bar's shown window left the screen
+    private var wasLive: Set<WinID> = []   // on screen at the last tick
 
     func glueAll() {
         guard !Settings.paused, !held else { return }
@@ -515,6 +516,13 @@ final class WM {
         reap()
         let (live, z) = listing(unknown: { [tracker] in tracker.look($0) })
         returned(live)
+        // a window we already knew that only comes on screen now gets another look: the first
+        // came while it couldn't join (Discord starts hidden in its tray, and showing it again
+        // sends no event), so it'd sit there unmanaged under the bar
+        for id in live.keys where !wasLive.contains(id) && groups.group(of: id) == nil && !parked.contains(id) && returnTo[id] == nil {
+            if let w = tracker.wins[id], !loose.contains(id) || stranded(live[id]!) != nil { adoptSoon(w) }
+        }
+        wasLive = Set(live.keys)
         for g in groups.all {
             if let t = tear, g.wins.contains(t.win.id) { continue }
             if let gr = grab, gr.moving, gr.win.id == g.active { continue }
@@ -1027,7 +1035,7 @@ final class WM {
 
     func icon(_ pid: pid_t) -> NSImage {
         if let i = icons[pid] { return i }
-        let i = NSRunningApplication(processIdentifier: pid)?.icon ?? NSImage(named: NSImage.applicationIconName)!
+        let i = Apps.app(pid)?.icon ?? NSImage(named: NSImage.applicationIconName)!
         icons[pid] = i
         return i
     }
@@ -1048,15 +1056,23 @@ final class WM {
                 if i <= g.wins.count { switchTo(g.wins[i - 1], in: g) }
             }
         case "put":
-            let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
+            let front = Apps.front
             let shown = currentGroup().flatMap { tracker.wins[$0.active] }.flatMap { $0.pid == front ? $0 : nil }
             if let n, n >= 1, let w = focusedWin() ?? shown { put(w, at: n) }
         case "ungroup": ungroupAll()
         case "auto": setAuto(!Settings.autoTab)
         case "pause": setPaused(true)
         case "resume": setPaused(false)
+        case "why": if let n { why(WinID(n)) }
         default: NSLog("reawm: unknown command \(c)")
         }
+    }
+
+    // `open reawm://why?n=<window number>`: every check that decides whether a window joins a bar, in the log
+    func why(_ id: WinID) {
+        guard let w = tracker.wins[id] else { note("why \(id): not tracked (its app didn't list it)"); return }
+        let f = w.frame
+        note("why \(id) (\(w.app?.localizedName ?? "?")): group \(groups.group(of: id) != nil) loose \(loose.contains(id)) parked \(parked.contains(id)) unfit \(unfit.contains(id)) excluded \(Settings.excluded.contains(w.bundle)) dynamic \(w.dynamic) minimized \(w.minimized) fullscreen \(w.fullscreen) on screen \(isOnScreen(id)) frame \(f.map { "\($0)" } ?? "none") visible \(f.map(visible) ?? false) stranded \(f.flatMap(stranded) != nil) tabbed display \(f.flatMap { Display.at(CGPoint(x: $0.midX, y: $0.midY)) }?.tabbed ?? false) eligible \(eligible(w))")
     }
 
     // ⌥⌘1-9: move a tab to that spot in its bar (9 is the end). a floating window
@@ -1082,7 +1098,7 @@ final class WM {
     // asking accessibility for the focused window is slow or empty in some apps
     // (Claude, being Electron), which made shortcuts fall through.
     func currentGroup() -> Group? {
-        let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+        let pid = Apps.front
         if let g = groups.all.first(where: { tracker.wins[$0.active]?.pid == pid }) { return g }
         if let g = groups.all.first(where: { $0.wins.contains { tracker.wins[$0]?.pid == pid } }) { return g }
         if let id = lastGroup, let g = groups.all.first(where: { $0.id == id }) { return g }
@@ -1255,6 +1271,11 @@ final class WM {
         DispatchQueue.main.asyncAfter(deadline: .now() + (tries == 4 ? 0.1 : 0.3)) { [weak self] in
             guard let self, tracker.wins[w.id] != nil, groups.group(of: w.id) == nil else { return }
             if held { adoptSoon(w, orFloat: orFloat, tries: tries); return }
+            if !parked.contains(w.id), let f = w.frame, let d = stranded(f) {
+                rescue(w, on: d)
+                adoptSoon(w, orFloat: orFloat, tries: 3)   // once it has taken its new spot
+                return
+            }
             if eligible(w) { adopt(w); return }
             if tries > 1 { adoptSoon(w, orFloat: orFloat, tries: tries - 1); return }
             // on a display with tabs off it isn't floating by choice: it joins once tabs are back on
@@ -1265,6 +1286,28 @@ final class WM {
         }
     }
 
+    // only a sliver of it on any display: where its tab was hidden when its app quit (a restart,
+    // ⌘Q on an app whose tab was hidden). apps save that spot and open there next time.
+    func stranded(_ r: CGRect) -> Display? {
+        guard r.width > 40, r.height > 40 else { return nil }
+        var hit: Display?
+        for d in Display.all {
+            let i = r.intersection(d.frame)
+            guard !i.isNull, i.width > 0, i.height > 0 else { continue }
+            if min(i.width, i.height) > 2 { return nil }
+            hit = d
+        }
+        return hit
+    }
+
+    // back where its display's bar shows windows, so it can join (or float on screen)
+    func rescue(_ w: Win, on d: Display) {
+        note("\(w.id) (\(w.app?.localizedName ?? "?")) opened in the corner where its tab was hidden, bringing it back")
+        loose.remove(w.id)
+        let f = home(homeKey(d, w.id)).flatMap { frames[$0.id] } ?? homeFrame(d)
+        w.setFrame(f)
+    }
+
     // a new window opens in its display's bar right after the shown tab, and takes over
     func adopt(_ w: Win) {
         guard Settings.autoTab, !Settings.paused, ready, tear == nil, !windowDrag, tracker.wins[w.id] != nil,
@@ -1272,7 +1315,7 @@ final class WM {
         guard let g = home(homeKey(d, w.id)) else { adoptAll(); return }
         // a window its app opened in the background joins as a hidden tab, like a browser
         // tab opened in the background, instead of taking over the bar
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier == w.pid
+        let front = Apps.front == w.pid
         note("new window \(w.id) (\(w.app?.localizedName ?? "?")) joins the bar\(front ? "" : " behind the shown tab")")
         remember(w)
         if front { cameFrom[g.id] = g.active }

@@ -30,7 +30,7 @@ to take the shown window out of its bar, hold ⌥⌘ while you drag it by its ti
 
 ⌘-tabbing to an app shows its window. minimizing the shown window minimizes the whole bar, and clicking it in the Dock brings the bar back. a window that goes full screen hands its spot to the tab you came from, so the desktop keeps a bar, and takes the spot back when it leaves full screen.
 
-the menu bar icon has the rest: the bar on the top, left or right, which displays get bars (all of them, only the main one, or the ones you tick), a switch for "tab every window", "no tabs" for whichever app is in front, pause and quit.
+the menu bar icon has the rest: the bar on the top, left or right, which displays get bars (all of them, only the main one, or the ones you tick), a switch for "tab every window", "no tabs" for whichever app is in front, pause, open at login and quit.
 
 ## how it hides windows
 
@@ -54,15 +54,17 @@ the download isn't notarized, so macOS refuses to open it the first time. go to 
 
 then it opens System Settings on the list of apps allowed to control your Mac (Privacy & Security → Accessibility, called Device Control and Data Access on macOS 27). switch reawm on there, or add it with + if it isn't listed. it needs that to move other apps' windows, and it starts working the moment you allow it.
 
+from then on it opens when you log in. untick Open at Login in its menu if you'd rather start it yourself.
+
 ## scripting
 
-`open reawm://next` runs a command from a script or a launcher. the others are `prev`, `tab?n=3`, `put?n=3`, `pause` and `resume`.
+`open reawm://next` runs a command from a script or a launcher. the others are `prev`, `tab?n=3`, `put?n=3`, `pause` and `resume`. `why?n=<window number>` writes every check reawm makes on that window to its log, for when one won't join a bar.
 
 ## rough edges
 
 - ⌥1 to ⌥9 are global shortcuts, so those keys stop typing ™, £ and • in every app.
 - apps that grab the whole keyboard (iPhone mirroring, VMs, remote desktops) swallow the shortcuts while they're in front.
-- if reawm crashes, hidden tabs stay parked in the corner until you open it again.
+- if reawm crashes, hidden tabs stay parked in the corner until it runs again. an app that quits while its tab is hidden remembers that spot too and reopens its window there; reawm brings it back when it sees it.
 - apps that only draw while their window is on screen, like a VM's window, freeze while they're a hidden tab. pick "no tabs" for them in the menu.
 - `~/Library/Logs/reawm.log` records every switch and the reason for it, which helps when something looks off.
 

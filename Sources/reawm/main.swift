@@ -1,5 +1,6 @@
 import AppKit
 import Core
+import ServiceManagement
 
 @MainActor
 final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -9,6 +10,13 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         Settings.register()
+        // opens at login unless you untick it: windows only come back from where reawm hid
+        // them while it runs. only the installed copy, so a build run from elsewhere never
+        // becomes the one that starts at login.
+        if !Settings.d.bool(forKey: "loginSet"), Bundle.main.bundlePath.hasPrefix("/Applications/") {
+            Settings.d.set(true, forKey: "loginSet")
+            setLogin(true)
+        }
         NSAppleEventManager.shared().setEventHandler(self, andSelector: #selector(url(_:_:)),
                                                      forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL))
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
@@ -102,6 +110,9 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         m.addItem(entry(Settings.paused ? "Resume" : "Pause", #selector(cmd(_:)), Settings.paused ? "resume" : "pause"))
         m.addItem(.separator())
+        let login = entry("Open at Login", #selector(toggleLogin))
+        login.state = SMAppService.mainApp.status == .enabled ? .on : .off
+        m.addItem(login)
         m.addItem(entry("Quit reawm", #selector(quit), key: "q"))
     }
 
@@ -118,6 +129,19 @@ final class App: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let r = i.representedObject as? String, let side = Settings.Side(rawValue: r) { wm.setSide(side) }
     }
     @objc func quit() { NSApp.terminate(nil) }
+
+    @objc func toggleLogin() { setLogin(SMAppService.mainApp.status != .enabled) }
+
+    func setLogin(_ on: Bool) {
+        do {
+            if on { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() }
+            note("open at login \(on ? "on" : "off")")
+        } catch {
+            note("open at login \(on ? "on" : "off") failed: \(error.localizedDescription)")
+            // switched off for reawm in System Settings: the switch lives there
+            if SMAppService.mainApp.status == .requiresApproval { SMAppService.openSystemSettingsLoginItems() }
+        }
+    }
 
     @objc func setDisplays(_ i: NSMenuItem) {
         guard let r = i.representedObject as? String, let mode = Settings.Displays(rawValue: r) else { return }
