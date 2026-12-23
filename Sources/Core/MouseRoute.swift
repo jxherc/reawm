@@ -7,7 +7,7 @@ import Foundation
 // digging. this runs on the tap's own thread and only waits for the main thread when its
 // answer changes the event: a window really being dragged, the pull keys, or reawm's own bar.
 public final class MouseRoute {
-    public enum Kind { case down, drag, up }
+    public enum Kind { case down, drag, up, lost }
 
     // the window under a press, from the window server, which never asks the app
     public struct Hit {
@@ -22,6 +22,34 @@ public final class MouseRoute {
         }
     }
 
+    // a window as the window server lists it
+    public struct Listed {
+        public var id: WinID
+        public var frame: CGRect
+        public var layer: Int
+        public var pid: pid_t
+
+        public init(id: WinID, frame: CGRect, layer: Int, pid: pid_t) {
+            self.id = id
+            self.frame = frame
+            self.layer = layer
+            self.pid = pid
+        }
+    }
+
+    // the window a press is on, from the window server's list (front to back). reawm only
+    // handles layer 0 windows, and most of what sits on other layers lets a click through:
+    // the dock and notification centre keep a sheet over the whole screen. so those are
+    // looked past, except a window of the app in front: a full screen game is on layer 25,
+    // and a press in it isn't on whatever is behind it. front is 0 when it isn't known.
+    public static func under(_ p: CGPoint, in list: [Listed], front: pid_t, me: pid_t) -> Hit? {
+        for w in list where w.frame.contains(p) {
+            if w.layer == 0 { return Hit(id: w.id, frame: w.frame, mine: w.pid == me) }
+            if w.pid == front, w.pid != me { return nil }
+        }
+        return nil
+    }
+
     // where the event should land instead, and the modifier keys to take off it
     public typealias Answer = (CGPoint?, CGEventFlags)
     public typealias Handle = (Kind, CGPoint, CGEventFlags, Hit?, CGRect?) -> Answer
@@ -29,7 +57,7 @@ public final class MouseRoute {
     private let queue: DispatchQueue
     private let every: TimeInterval
     private let pullKeys: CGEventFlags
-    private let hit: (CGPoint) -> Hit?
+    private let hit: (CGPoint, pid_t) -> Hit?
     private let frame: (WinID) -> CGRect?
     private let handle: Handle
 
@@ -40,7 +68,7 @@ public final class MouseRoute {
 
     // every: how often a held click checks whether its window is moving
     public init(on queue: DispatchQueue, every: TimeInterval = 0.008, pullKeys: CGEventFlags,
-                hit: @escaping (CGPoint) -> Hit?, frame: @escaping (WinID) -> CGRect?, handle: @escaping Handle) {
+                hit: @escaping (CGPoint, pid_t) -> Hit?, frame: @escaping (WinID) -> CGRect?, handle: @escaping Handle) {
         self.queue = queue
         self.every = every
         self.pullKeys = pullKeys
@@ -49,14 +77,16 @@ public final class MouseRoute {
         self.handle = handle
     }
 
-    public func send(_ k: Kind, _ p: CGPoint, _ f: CGEventFlags) -> Answer {
+    // front: the app in front, as the event says it (0 when it doesn't)
+    public func send(_ k: Kind, _ p: CGPoint, _ f: CGEventFlags, front: pid_t = 0) -> Answer {
         switch k {
         case .down:
-            let h = hit(p)
+            let h = hit(p, front)
             press = h
             moved = false
             strip = []
-            guard f.contains(pullKeys) else {
+            // with no window under the press there's nothing to pull, so nothing to ask
+            guard f.contains(pullKeys), h != nil else {
                 queue.async { [handle] in _ = handle(k, p, f, h, nil) }
                 return (nil, [])
             }
@@ -77,6 +107,17 @@ public final class MouseRoute {
             press = nil
             queue.async { [handle] in _ = handle(k, p, f, h, nil) }
             return (nil, strip)
+        case .lost:
+            return (nil, [])
         }
+    }
+
+    // macOS switches a tap off when it answers too slowly (the main thread was stuck during
+    // a window drag), and what happened meanwhile went by unseen, a release maybe. so the
+    // press is over as far as reawm knows, on both threads
+    public func lost() {
+        guard press != nil else { return }
+        press = nil
+        queue.async { [handle] in _ = handle(.lost, .zero, [], nil, nil) }
     }
 }

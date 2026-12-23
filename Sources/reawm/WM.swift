@@ -91,13 +91,14 @@ final class WM {
         let route = MouseRoute(on: .main, pullKeys: Self.pullKeys, hit: Tracker.hit, frame: Tracker.bounds) { [weak self] t, p, k, h, now in
             MainActor.assumeIsolated { self?.mouse(t, p, k, h, now) ?? (nil, []) }
         }
-        tap.onMouse = { t, p, k in
+        tap.onMouse = { t, p, k, front in
             switch t {
-            case .leftMouseDown: route.send(.down, p, k)
+            case .leftMouseDown: route.send(.down, p, k, front: front)
             case .leftMouseDragged: route.send(.drag, p, k)
             default: route.send(.up, p, k)
             }
         }
+        tap.onLost = { route.lost() }
         if !tap.start() { NSLog("reawm: event tap failed, dragging windows into tabs is off") }
         keyTap.onKey = { [weak self] k, f, rep in self?.shortcut(k, f, rep) ?? false }
         if !keyTap.start() {
@@ -727,6 +728,14 @@ final class WM {
     // the modifier keys macOS mustn't see on it. now is the pressed window's frame, given
     // once it isn't where it was at the press (MouseRoute decides what gets here)
     func mouse(_ t: MouseRoute.Kind, _ p: CGPoint, _ k: CGEventFlags, _ h: MouseRoute.Hit?, _ now: CGRect?) -> (CGPoint?, CGEventFlags) {
+        // the release may have gone by unseen (MouseRoute.lost), so nothing is held any more.
+        // the bar catches up with its window by itself: follow() and the tick
+        if t == .lost {
+            grab = nil
+            tear = nil
+            _ = endAim()
+            return (nil, [])
+        }
         guard !Settings.paused else { return (nil, []) }
         if tear != nil { tearMouse(t, p); return (nil, []) }
         let pullKeys = Self.pullKeys
@@ -796,6 +805,8 @@ final class WM {
                 }
             }
             return (nil, g.pulling ? pullKeys : [])
+        case .lost:
+            return (nil, [])
         }
     }
 
@@ -906,7 +917,7 @@ final class WM {
         case .up:
             tear = nil
             if let t = endAim() { join(tr.win, t) }
-        case .down:
+        case .down, .lost:
             break
         }
     }
