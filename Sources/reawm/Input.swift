@@ -1,6 +1,18 @@
 import AppKit
 import Carbon
 
+private func listen(_ port: CFMachPort, _ name: String) {
+    let src = CFMachPortCreateRunLoopSource(nil, port, 0)
+    let t = Thread {
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+        CFRunLoopRun()
+    }
+    t.name = name
+    t.qualityOfService = .userInteractive
+    t.start()
+}
+
 // one event tap that watches the left mouse button (window drags)
 final class Tap {
     // return a point to move the event there before any app sees it (the bar's wall),
@@ -15,8 +27,8 @@ final class Tap {
         guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                            eventsOfInterest: mask, callback: tapCallback, userInfo: me) else { return false }
         self.port = port
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
+        // on a thread of its own, like the keys below: see MouseRoute
+        listen(port, "reawm mouse")
         return true
     }
 
@@ -61,15 +73,7 @@ final class KeyTap {
         self.port = port
         // every key on the mac waits for this tap, so it runs on a thread of its own: on the main
         // thread, any wait there (an app slow to answer accessibility) stalled all typing
-        let src = CFMachPortCreateRunLoopSource(nil, port, 0)
-        let t = Thread {
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
-            CGEvent.tapEnable(tap: port, enable: true)
-            CFRunLoopRun()
-        }
-        t.name = "reawm keys"
-        t.qualityOfService = .userInteractive
-        t.start()
+        listen(port, "reawm keys")
         return true
     }
 

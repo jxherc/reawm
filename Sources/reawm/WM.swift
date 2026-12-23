@@ -88,8 +88,17 @@ final class WM {
         // AX only lists windows on the current Space, so ask the window server what still exists
         groups.prune(keeping: existing())
 
+        let route = MouseRoute(on: .main, pullKeys: Self.pullKeys, hit: Tracker.hit, frame: Tracker.bounds) { [weak self] t, p, k, h, now in
+            MainActor.assumeIsolated { self?.mouse(t, p, k, h, now) ?? (nil, []) }
+        }
+        tap.onMouse = { t, p, k in
+            switch t {
+            case .leftMouseDown: route.send(.down, p, k)
+            case .leftMouseDragged: route.send(.drag, p, k)
+            default: route.send(.up, p, k)
+            }
+        }
         if !tap.start() { NSLog("reawm: event tap failed, dragging windows into tabs is off") }
-        tap.onMouse = { [weak self] t, p, k in self?.mouse(t, p, k) ?? (nil, []) }
         keyTap.onKey = { [weak self] k, f, rep in self?.shortcut(k, f, rep) ?? false }
         if !keyTap.start() {
             NSLog("reawm: key tap failed, falling back to Carbon hotkeys")
@@ -712,29 +721,33 @@ final class WM {
 
     // MARK: dragging
 
+    static let pullKeys: CGEventFlags = [.maskAlternate, .maskCommand]
+
     // returns where the event should land instead, when a drag hits the bar's wall, and
-    // the modifier keys macOS mustn't see on it
-    func mouse(_ t: CGEventType, _ p: CGPoint, _ k: CGEventFlags) -> (CGPoint?, CGEventFlags) {
+    // the modifier keys macOS mustn't see on it. now is the pressed window's frame, given
+    // once it isn't where it was at the press (MouseRoute decides what gets here)
+    func mouse(_ t: MouseRoute.Kind, _ p: CGPoint, _ k: CGEventFlags, _ h: MouseRoute.Hit?, _ now: CGRect?) -> (CGPoint?, CGEventFlags) {
         guard !Settings.paused else { return (nil, []) }
         if tear != nil { tearMouse(t, p); return (nil, []) }
-        let pullKeys: CGEventFlags = [.maskAlternate, .maskCommand]
+        let pullKeys = Self.pullKeys
         switch t {
-        case .leftMouseDown:
-            guard let w = tracker.win(at: p), let f = w.frame else { grab = nil; return (nil, []) }
+        case .down:
+            guard let h, let w = tracker.wins[h.id] else { grab = nil; return (nil, []) }
+            let f = h.frame
             var g = Grab(win: w, start: f, at: p)
             // ⌥⌘ on the shown window's title bar pulls it out of its bar. macOS would take
             // a drag with ⌥ held for its own tiling, so it never sees those keys on this drag.
             g.pulling = k.contains(pullKeys) && groups.group(of: w.id)?.active == w.id && p.y <= f.minY + Settings.titleBand
             grab = g
             return (nil, g.pulling ? pullKeys : [])
-        case .leftMouseDragged:
+        case .drag:
             guard var g = grab else { return (nil, []) }
             var p = p
-            if !g.moving, !g.resizing, let f = g.win.frame {
+            if !g.moving, !g.resizing, let f = now {
                 if f.size != g.start.size { g.resizing = true } else if f.origin != g.start.origin { g.moving = true }
             }
-            // which edges a resize drags: look until it's known, not on every event
-            if g.resizing, !g.edgesKnown, let f = g.win.frame {
+            // which edges a resize drags
+            if g.resizing, !g.edgesKnown, let f = now {
                 g.edgesKnown = true
                 if f.minY != g.start.minY { g.edges.insert(.top) }
                 if f.minX != g.start.minX { g.edges.insert(.left) }
@@ -763,7 +776,7 @@ final class WM {
             }
             grab = g
             return (p, g.pulling ? pullKeys : [])
-        case .leftMouseUp:
+        case .up:
             guard let g = grab else { return (nil, []) }
             grab = nil
             let t = endAim()
@@ -783,10 +796,7 @@ final class WM {
                 }
             }
             return (nil, g.pulling ? pullKeys : [])
-        default:
-            break
         }
-        return (nil, [])
     }
 
     // the window or strip under p that a drop would join. only a window's title
@@ -887,16 +897,16 @@ final class WM {
         tear = Tear(win: w, grip: grip)
     }
 
-    private func tearMouse(_ t: CGEventType, _ p: CGPoint) {
+    private func tearMouse(_ t: MouseRoute.Kind, _ p: CGPoint) {
         guard let tr = tear else { return }
         switch t {
-        case .leftMouseDragged:
+        case .drag:
             tr.win.move(to: CGPoint(x: p.x - tr.grip.x, y: p.y - tr.grip.y))
             aim(p, dragging: tr.win.id)
-        case .leftMouseUp:
+        case .up:
             tear = nil
             if let t = endAim() { join(tr.win, t) }
-        default:
+        case .down:
             break
         }
     }
@@ -1028,10 +1038,7 @@ final class WM {
         return (out, z)
     }
 
-    private func bounds(_ d: [String: Any]) -> CGRect? {
-        guard let b = d[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
-        return CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-    }
+    private func bounds(_ d: [String: Any]) -> CGRect? { Tracker.rect(d) }
 
     func icon(_ pid: pid_t) -> NSImage {
         if let i = icons[pid] { return i }
