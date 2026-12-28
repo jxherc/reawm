@@ -147,3 +147,27 @@ final class CoreTests: XCTestCase {
         XCTAssertEqual(back.all.first?.id, gs.all.first?.id)
     }
 }
+
+final class TakenKeysTests: XCTestCase {
+    func testATakenKeysReleaseIsTakenToo() {
+        var t = TakenKeys()
+        XCTAssertTrue(t.down(48, take: true))
+        XCTAssertTrue(t.up(48))
+        XCTAssertFalse(t.up(48))
+    }
+
+    func testAKeyLeftAloneKeepsItsRelease() {
+        var t = TakenKeys()
+        XCTAssertFalse(t.down(48, take: false))
+        XCTAssertFalse(t.up(48))
+    }
+
+    // ⌥⇥ was taken and its release went by unseen (the tap was off). tab alone, later,
+    // must get its release: a game would see the key held for good
+    func testAnUnseenReleaseDoesntEatTheNextOne() {
+        var t = TakenKeys()
+        XCTAssertTrue(t.down(48, take: true))
+        XCTAssertFalse(t.down(48, take: false))
+        XCTAssertFalse(t.up(48))
+    }
+}

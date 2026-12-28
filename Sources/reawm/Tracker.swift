@@ -173,18 +173,25 @@ final class Tracker {
         }
     }
 
-    // the window under a screen point (top-left coords), using the window server's z order
-    func win(at pt: CGPoint) -> Win? {
+    // the window under a screen point (top-left coords), using the window server's z order.
+    // called on the mouse tap's thread
+    static func hit(_ pt: CGPoint, front: pid_t) -> MouseRoute.Hit? {
         guard let info = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
-        for d in info {
-            guard (d[kCGWindowLayer as String] as? Int) == 0,
-                  let id = d[kCGWindowNumber as String] as? WinID,
-                  let b = d[kCGWindowBounds as String] as? [String: CGFloat] else { continue }
-            let r = CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
-            guard r.contains(pt) else { continue }
-            return wins[id]
+        let list: [MouseRoute.Listed] = info.compactMap { d in
+            guard let id = d[kCGWindowNumber as String] as? WinID, let layer = d[kCGWindowLayer as String] as? Int,
+                  let pid = d[kCGWindowOwnerPID as String] as? pid_t, let r = rect(d) else { return nil }
+            return .init(id: id, frame: r, layer: layer, pid: pid)
         }
-        return nil
+        return MouseRoute.under(pt, in: list, front: front, me: getpid())
+    }
+
+    static func bounds(_ id: WinID) -> CGRect? {
+        (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first.flatMap(rect)
+    }
+
+    static func rect(_ d: [String: Any]) -> CGRect? {
+        guard let b = d[kCGWindowBounds as String] as? [String: CGFloat] else { return nil }
+        return CGRect(x: b["X"] ?? 0, y: b["Y"] ?? 0, width: b["Width"] ?? 0, height: b["Height"] ?? 0)
     }
 }
 

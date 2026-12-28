@@ -1,11 +1,26 @@
 import AppKit
 import Carbon
+import Core
+
+private func listen(_ port: CFMachPort, _ name: String) {
+    let src = CFMachPortCreateRunLoopSource(nil, port, 0)
+    let t = Thread {
+        CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
+        CGEvent.tapEnable(tap: port, enable: true)
+        CFRunLoopRun()
+    }
+    t.name = name
+    t.qualityOfService = .userInteractive
+    t.start()
+}
 
 // one event tap that watches the left mouse button (window drags)
 final class Tap {
     // return a point to move the event there before any app sees it (the bar's wall),
     // and modifier keys to take off it (a ⌥⌘ pull mustn't look like macOS's ⌥ tiling drag)
-    var onMouse: ((CGEventType, CGPoint, CGEventFlags) -> (CGPoint?, CGEventFlags))?
+    // the last value is the app in front, which is where the event says it's going
+    var onMouse: ((CGEventType, CGPoint, CGEventFlags, pid_t) -> (CGPoint?, CGEventFlags))?
+    var onLost: (() -> Void)?   // macOS switched the tap off for a while
     private var port: CFMachPort?
 
     func start() -> Bool {
@@ -15,20 +30,22 @@ final class Tap {
         guard let port = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                            eventsOfInterest: mask, callback: tapCallback, userInfo: me) else { return false }
         self.port = port
-        CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, port, 0), .commonModes)
-        CGEvent.tapEnable(tap: port, enable: true)
+        // on a thread of its own, like the keys below: see MouseRoute
+        listen(port, "reawm mouse")
         return true
     }
 
     fileprivate func handle(_ type: CGEventType, _ e: CGEvent) {
         switch type {
         case .tapDisabledByTimeout, .tapDisabledByUserInput:
+            onLost?()
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
         case .leftMouseDown, .leftMouseUp, .leftMouseDragged:
             let p = e.location
             // the app resizing or moving its window reads this event, so the limit has to
             // be in the event itself: moving the pointer afterwards is a frame too late
-            guard let (q, strip) = onMouse?(type, p, e.flags) else { return }
+            let front = pid_t(e.getIntegerValueField(.eventTargetUnixProcessID))
+            guard let (q, strip) = onMouse?(type, p, e.flags, front) else { return }
             if let q, q != p {
                 e.location = q
                 if q.y != p.y { e.setIntegerValueField(.mouseEventDeltaY, value: 0) }
@@ -51,7 +68,7 @@ private func tapCallback(_ proxy: CGEventTapProxy, _ type: CGEventType, _ e: CGE
 final class KeyTap {
     var onKey: (@Sendable (Int, CGEventFlags, Bool) -> Bool)?   // key code, modifiers, is a repeat
     private var port: CFMachPort?
-    private var taken: Set<Int64> = []   // keys whose key-up we swallow too
+    private var taken = TakenKeys()
 
     func start() -> Bool {
         let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue) | (CGEventMask(1) << CGEventType.keyUp.rawValue)
@@ -61,15 +78,7 @@ final class KeyTap {
         self.port = port
         // every key on the mac waits for this tap, so it runs on a thread of its own: on the main
         // thread, any wait there (an app slow to answer accessibility) stalled all typing
-        let src = CFMachPortCreateRunLoopSource(nil, port, 0)
-        let t = Thread {
-            CFRunLoopAddSource(CFRunLoopGetCurrent(), src, .commonModes)
-            CGEvent.tapEnable(tap: port, enable: true)
-            CFRunLoopRun()
-        }
-        t.name = "reawm keys"
-        t.qualityOfService = .userInteractive
-        t.start()
+        listen(port, "reawm keys")
         return true
     }
 
@@ -80,9 +89,9 @@ final class KeyTap {
             if let port { CGEvent.tapEnable(tap: port, enable: true) }
         case .keyDown:
             let rep = e.getIntegerValueField(.keyboardEventAutorepeat) != 0
-            if onKey?(Int(k), e.flags, rep) == true { taken.insert(k); return true }
+            if taken.down(k, take: onKey?(Int(k), e.flags, rep) == true) { return true }
         case .keyUp:
-            if taken.remove(k) != nil { return true }
+            if taken.up(k) { return true }
         default:
             break
         }
