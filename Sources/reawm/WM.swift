@@ -375,8 +375,13 @@ final class WM {
     func show(_ g: Group, at forced: CGRect? = nil) {
         guard let a = tracker.wins[g.active] else { return }
         let live = parked.contains(a.id) ? nil : a.frame.flatMap { visible($0) ? $0 : nil }
-        guard let f = forced ?? live ?? frames[g.id] ?? a.frame else { return }
+        guard let raw = forced ?? live ?? frames[g.id] ?? a.frame else { return }
+        // never place a shown tab up into the bar's space: the clamp that
+        // would fix it afterwards is the one that used to shrink the window
+        // a strip-height per pass when the app wouldn't stay put
+        let f = roomy(raw)
         frames[g.id] = f
+        clampLog[a.id] = nil
         place(a, f)
         lastShown[a.id] = Date()
         accepted[g.id] = nil
@@ -507,13 +512,29 @@ final class WM {
     // once the window stops changing (a zoom animates through many frames), push it
     // back under the bar
     private var clampWork: [WinID: DispatchWorkItem] = [:]
+    private var clampLog: [WinID: (count: Int, last: Date)] = [:]
     func clampSoon(_ w: Win) {
         clampWork[w.id]?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !windowDrag, groups.group(of: w.id)?.active == w.id, !w.fullscreen, let f = w.frame, !covers(f) else { return }
             let r = roomy(f)
-            guard r != f else { return }
-            note("pushed \(w.id) back under the bar")
+            guard r != f else { clampLog[w.id] = nil; return }
+            // an app that won't stay under the bar (it drops the move, or its
+            // own zoom/fill pushes the top back up) must not be clamped over
+            // and over: each pass used to shrink it another strip-height.
+            // three tries per episode, then leave it until it settles or the
+            // user switches tabs (show() clears the count).
+            let now = Date()
+            var entry = clampLog[w.id] ?? (count: 0, last: .distantPast)
+            if now.timeIntervalSince(entry.last) > 2 { entry.count = 0 }
+            guard entry.count < 3 else {
+                if entry.count == 3 { note("giving up pushing \(w.id) under the bar, it keeps coming back at \(f)"); entry.count = 4; clampLog[w.id] = entry }
+                return
+            }
+            entry.count += 1
+            entry.last = now
+            clampLog[w.id] = entry
+            note("pushed \(w.id) back under the bar from \(f) to \(r)")
             w.setFrame(r)
             if let g = groups.group(of: w.id) { frames[g.id] = r; strips[g.id]?.move(stripRect(r)) }
         }
@@ -984,14 +1005,21 @@ final class WM {
         case .top:
             let top = v.minY + Settings.stripHeight + g
             guard f.minY < top else { return f }
+            // a window that fits under the bar only needs moving down, not
+            // shrinking: shrinking again when the app didn't take the new
+            // position (or pushed its top back up) ratchets the bottom edge
+            // up a strip-height at a time, visibly eating the window
+            if f.height <= v.maxY - top { return CGRect(x: f.minX, y: top, width: f.width, height: f.height) }
             return CGRect(x: f.minX, y: top, width: f.width, height: max(200, f.maxY - top))
         case .left:
             let left = v.minX + Settings.sideWidth + g
             guard f.minX < left else { return f }
+            if f.width <= v.maxX - left { return CGRect(x: left, y: f.minY, width: f.width, height: f.height) }
             return CGRect(x: left, y: f.minY, width: max(300, f.maxX - left), height: f.height)
         case .right:
             let right = v.maxX - Settings.sideWidth - g
             guard f.maxX > right else { return f }
+            if f.width <= right - v.minX { return CGRect(x: right - f.width, y: f.minY, width: f.width, height: f.height) }
             return CGRect(x: f.minX, y: f.minY, width: max(300, right - f.minX), height: f.height)
         }
     }
