@@ -29,8 +29,7 @@ final class WM {
     private var homes: [String: UUID] = [:]      // display + Space -> the bar every window there joins
     private var orig: [WinID: CGRect] = [:]      // where a window was before it became a tab
     private var loose: Set<WinID> = []           // pulled out by hand, so auto tabbing leaves it alone
-    private var floated: Set<WinID> = []         // auto-tabbing gave up for now; reconsidered while on screen
-    private var retryAt: [WinID: Date] = [:]     // next periodic reconsideration of an ungrouped window
+    private var late: [WinID: (at: Date, wait: TimeInterval)] = [:]   // couldn't join when they opened, looked at again
     private var ready = false
     private var cameFrom: [UUID: WinID] = [:]   // the tab shown before the current one, per group
     private var lastShown: [WinID: Date] = [:]
@@ -159,8 +158,6 @@ final class WM {
         switch e {
         case .gone:
             parked.remove(w.id)
-            floated.remove(w.id)
-            retryAt[w.id] = nil
             guard let g = groups.group(of: w.id) else { return }
             let shown = g.active == w.id
             groups.remove(w.id)
@@ -169,9 +166,7 @@ final class WM {
             // exists: if it shows up again it rejoins this bar
             if exists(w.id), let partner = g.wins.first { returnTo[w.id] = partner }
         case .focused:
-            // a window we know but never adopted (it wasn't ready when it opened)
-            // getting focus is the user reaching for it: try adopting it again
-            if groups.group(of: w.id) == nil { adoptSoon(w); return }
+            late[w.id]?.at = .distantPast   // you're reaching for it: look at the next tick
             // a hidden tab you reach some other way (⌘`, the Dock, Window menu) comes to the front
             guard tear == nil, let g = groups.group(of: w.id), w.frame != nil, Spaces.showing(w.id), !w.fullscreen else { return }
             if g.active == w.id { glue(g); return }
@@ -206,9 +201,8 @@ final class WM {
         case .created:
             // a window that just opened joins its display's bar as the shown tab if it can
             // take any size. settings panes and fixed-size windows float on top instead.
-            guard ready else { adoptSoon(w); return }
-            if let partner = returnTo.removeValue(forKey: w.id) { rejoin(w, partner); return }
-            adoptSoon(w, orFloat: true)
+            if ready, let partner = returnTo.removeValue(forKey: w.id) { rejoin(w, partner); return }
+            adoptSoon(w)
         }
     }
 
@@ -364,7 +358,10 @@ final class WM {
               Apps.front == pid else { return }
         let el: AXUIElement? = AXUIElementCreateApplication(pid).get(kAXFocusedWindowAttribute)
         var w = el.flatMap { tracker.win(for: $0, pid: pid) }
-        if let f = w, groups.group(of: f.id) == nil { adoptSoon(f); return }   // brought to front but never adopted: try again
+        if let f = w, groups.group(of: f.id) == nil {   // it's showing a window of its own
+            late[f.id]?.at = .distantPast
+            return
+        }
         if w == nil {
             // focus on nothing: show the app's most recent tab, unless one is already showing
             if groups.all.contains(where: { tracker.wins[$0.active]?.pid == pid }) { return }
@@ -607,22 +604,13 @@ final class WM {
         // a window we already knew that only comes on screen now gets another look: the first
         // came while it couldn't join (Discord starts hidden in its tray, and showing it again
         // sends no event), so it'd sit there unmanaged under the bar
-        for id in live.keys where groups.group(of: id) == nil && !parked.contains(id) && returnTo[id] == nil {
+        for id in live.keys where !wasLive.contains(id) && groups.group(of: id) == nil && !parked.contains(id) && returnTo[id] == nil {
             guard let w = tracker.wins[id] else { continue }
-            if loose.contains(id) {
-                if !wasLive.contains(id), stranded(live[id]!) != nil { adoptSoon(w) }
-                continue
-            }
-            // not just on first sight: a window that wasn't ready then (Electron
-            // apps settle slowly, a locked/asleep display hides it) would otherwise
-            // sit unmanaged for good. reconsider every few seconds while it's live.
-            if !wasLive.contains(id) || Date() >= (retryAt[id] ?? .distantPast) {
-                retryAt[id] = Date().addingTimeInterval(5)
-                if floated.contains(id), !eligible(w) { continue }
-                adoptSoon(w)
-            }
+            if stranded(live[id]!) != nil || late[id] == nil && !loose.contains(id) { adoptSoon(w) }
+            late[id]?.at = Date().addingTimeInterval(0.1)
         }
         wasLive = Set(live.keys)
+        lookAtLate(live)
         for g in groups.all {
             if let t = tear, g.wins.contains(t.win.id) { continue }
             if let gr = grab, gr.moving, gr.win.id == g.active { continue }
@@ -1005,7 +993,6 @@ final class WM {
         let shown = g.active == w.id
         groups.remove(w.id)
         loose.insert(w.id)
-        floated.remove(w.id)
         orig[w.id] = nil
         settle(g, shownLeft: shown)
     }
@@ -1017,7 +1004,6 @@ final class WM {
         let shown = g.active == id
         groups.remove(id)
         loose.insert(id)
-        floated.remove(id)
         orig[id] = nil
         settle(g, shownLeft: shown)
         let p = Display.mouse
@@ -1210,7 +1196,7 @@ final class WM {
     func why(_ id: WinID) {
         guard let w = tracker.wins[id] else { note("why \(id): not tracked (its app didn't list it)"); return }
         let f = w.frame
-        note("why \(id) (\(w.app?.localizedName ?? "?")): group \(groups.group(of: id) != nil) loose \(loose.contains(id)) floated \(floated.contains(id)) parked \(parked.contains(id)) unfit \(unfit.contains(id)) excluded \(Settings.excluded.contains(w.bundle)) dynamic \(w.dynamic) minimized \(w.minimized) fullscreen \(w.fullscreen) on screen \(isOnScreen(id)) frame \(f.map { "\($0)" } ?? "none") visible \(f.map(visible) ?? false) stranded \(f.flatMap(stranded) != nil) tabbed display \(f.flatMap { Display.at(CGPoint(x: $0.midX, y: $0.midY)) }?.tabbed ?? false) eligible \(eligible(w))")
+        note("why \(id) (\(w.app?.localizedName ?? "?")): group \(groups.group(of: id) != nil) loose \(loose.contains(id)) parked \(parked.contains(id)) unfit \(unfit.contains(id)) excluded \(Settings.excluded.contains(w.bundle)) dynamic \(w.dynamic) minimized \(w.minimized) fullscreen \(w.fullscreen) on screen \(isOnScreen(id)) frame \(f.map { "\($0)" } ?? "none") visible \(f.map(visible) ?? false) stranded \(f.flatMap(stranded) != nil) tabbed display \(f.flatMap { Display.at(CGPoint(x: $0.midX, y: $0.midY)) }?.tabbed ?? false) eligible \(eligible(w))")
     }
 
     // ⌥⌘1-9: move a tab to that spot in its bar (9 is the end). a floating window
@@ -1227,7 +1213,6 @@ final class WM {
               let d = Display.at(CGPoint(x: f.midX, y: f.midY)),
               let g = home(homeKey(d)) ?? currentGroup() else { return }
         loose.remove(w.id)
-        floated.remove(w.id)
         unfit.remove(w.id)
         note("put \(w.id) (\(w.app?.localizedName ?? "?")) into the bar at \(n)")
         join(w, Target(win: g.active, index: n == 9 ? nil : n - 1, rect: .zero))
@@ -1297,7 +1282,7 @@ final class WM {
         homes.removeAll()
         orig.removeAll()
         loose.removeAll()
-        floated.removeAll()
+        late.removeAll()   // one of these joining later would pull every other window back in
         changed()
     }
 
@@ -1398,36 +1383,49 @@ final class WM {
     }
 
     func eligible(_ w: Win) -> Bool {
-        w.dynamic && !Settings.excluded.contains(w.bundle) && !loose.contains(w.id) && !unfit.contains(w.id) && groups.group(of: w.id) == nil
-            && !w.minimized && !w.fullscreen && isOnScreen(w.id) && (w.frame.map(visible) ?? false)
+        !Settings.excluded.contains(w.bundle) && !loose.contains(w.id) && !unfit.contains(w.id) && groups.group(of: w.id) == nil
+            && w.dynamic && !w.minimized && !w.fullscreen && isOnScreen(w.id) && (w.frame.map(visible) ?? false)
             && (w.frame.flatMap { Display.at(CGPoint(x: $0.midX, y: $0.midY)) }?.tabbed ?? false)
     }
 
-    // new windows settle their size and spot first
     // new windows settle their size, spot and buttons first, so look a few times.
-    // orFloat: if it never qualifies, it's a floating window from then on.
-    func adoptSoon(_ w: Win, orFloat: Bool = false, tries: Int = 10) {
+    // one that still can't join floats, and lookAtLate() comes back to it.
+    func adoptSoon(_ w: Win, tries: Int = 4) {
         guard ready else { return }
-        // Electron windows can take seconds to settle role/buttons/size; ~12 s of
-        // retries before floating, not ~1 s
-        let delay: TimeInterval = tries == 10 ? 0.1 : tries > 7 ? 0.3 : tries > 4 ? 1 : 2
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + (tries == 4 ? 0.1 : 0.3)) { [weak self] in
             guard let self, tracker.wins[w.id] != nil, groups.group(of: w.id) == nil else { return }
-            if held { adoptSoon(w, orFloat: orFloat, tries: tries); return }
+            if held { adoptSoon(w, tries: tries); return }
             if !parked.contains(w.id), let f = w.frame, let d = stranded(f) {
                 rescue(w, on: d)
-                adoptSoon(w, orFloat: orFloat, tries: 7)   // once it has taken its new spot
+                adoptSoon(w, tries: 3)   // once it has taken its new spot
                 return
             }
             if eligible(w) { adopt(w); return }
-            if tries > 1 { adoptSoon(w, orFloat: orFloat, tries: tries - 1); return }
+            if tries > 1 { adoptSoon(w, tries: tries - 1); return }
             // on a display with tabs off it isn't floating by choice: it joins once tabs are back on
-            guard orFloat, !loose.contains(w.id), w.frame.flatMap({ Display.at(CGPoint(x: $0.midX, y: $0.midY)) })?.tabbed ?? true else { return }
-            // floated, not loose: loose is the user's own pull-out and is never
-            // reconsidered, a window that merely wasn't ready must be
-            floated.insert(w.id)
-            note("new window \(w.id) (\(w.app?.localizedName ?? "?")) floats for now: dynamic \(w.dynamic) minimized \(w.minimized) fullscreen \(w.fullscreen) excluded \(Settings.excluded.contains(w.bundle)) frame \(w.frame.map { "\($0)" } ?? "none")")
-            changed()
+            guard late[w.id] == nil, !loose.contains(w.id), !unfit.contains(w.id),
+                  w.frame.flatMap({ Display.at(CGPoint(x: $0.midX, y: $0.midY)) })?.tabbed ?? true else { return }
+            note("window \(w.id) (\(w.app?.localizedName ?? "?")) floats, it can't join yet")
+            late[w.id] = (Date().addingTimeInterval(1), 1)
+        }
+    }
+
+    // Electron apps can take many seconds to give a window its buttons. settings windows never
+    // get theirs, and asking an app that hangs stops everything until it times out, so each
+    // look waits longer than the one before, up to every 10 minutes
+    func lookAtLate(_ live: [WinID: CGRect]) {
+        guard Settings.autoTab, tear == nil, !windowDrag else { return }
+        for (id, l) in late {
+            guard let w = tracker.wins[id], groups.group(of: id) == nil else { late[id] = nil; continue }
+            let now = Date()
+            guard now >= l.at, live[id] != nil else { continue }
+            if eligible(w) {
+                late[id] = nil
+                adopt(w)
+                continue
+            }
+            let wait = min(l.wait * (Date().timeIntervalSince(now) > 0.5 ? 4 : 1.5), 600)
+            late[id] = (Date().addingTimeInterval(wait), wait)
         }
     }
 
@@ -1449,7 +1447,6 @@ final class WM {
     func rescue(_ w: Win, on d: Display) {
         note("\(w.id) (\(w.app?.localizedName ?? "?")) opened in the corner where its tab was hidden, bringing it back")
         loose.remove(w.id)
-        floated.remove(w.id)
         let f = home(homeKey(d, w.id)).flatMap { frames[$0.id] } ?? homeFrame(d)
         w.setFrame(f)
     }
@@ -1462,7 +1459,6 @@ final class WM {
         // a window its app opened in the background joins as a hidden tab, like a browser
         // tab opened in the background, instead of taking over the bar
         let front = Apps.front == w.pid
-        floated.remove(w.id)
         note("new window \(w.id) (\(w.app?.localizedName ?? "?")) joins the bar\(front ? "" : " behind the shown tab")")
         remember(w)
         if front { cameFrom[g.id] = g.active }
@@ -1519,8 +1515,8 @@ final class WM {
 
     // windows that can't take the bar's size (fixed-size settings windows and the
     // like) don't belong in a bar: they go back where they were and stay out
-    func checkFitSoon(_ ids: [WinID], _ g: Group, final: Bool = false) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + (final ? 1.5 : 0.3)) { [weak self] in
+    func checkFitSoon(_ ids: [WinID], _ g: Group, last: Bool = false) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + (last ? 1.5 : 0.3)) { [weak self] in
             guard let self, let f = frames[g.id] else { return }
             for id in ids {
                 guard groups.group(of: id) === g, let w = tracker.wins[id], let r = w.frame else { continue }
@@ -1531,8 +1527,8 @@ final class WM {
                 let wide = abs(r.width - f.width) <= 40 || abs(r.width - before.width) > 40
                 let tall = abs(r.height - f.height) <= 40 || abs(r.height - before.height) > 40
                 if wide && tall { continue }
-                // a slow app may not have taken the size yet: one more look before ejecting
-                if !final { checkFitSoon([id], g, final: true); continue }
+                // a slow app may still be on its way to that size
+                if !last { checkFitSoon([id], g, last: true); continue }
                 note("\(id) (\(w.app?.localizedName ?? "?")) can't be \(Int(f.width))x\(Int(f.height)), stays out of the bar")
                 let shown = g.active == id
                 groups.remove(id)
@@ -1552,7 +1548,6 @@ final class WM {
         var homes: [String: UUID]?
         var orig: [WinID: CGRect]?
         var loose: [WinID]?
-        var floated: [WinID]?
     }
 
     static var stateURL: URL {
@@ -1569,7 +1564,6 @@ final class WM {
         homes = s.homes ?? [:]
         orig = s.orig ?? [:]
         loose = Set(s.loose ?? [])
-        floated = Set(s.floated ?? [])
     }
 
     func changed() {
@@ -1587,8 +1581,7 @@ final class WM {
         let known = existing()
         let s = State(groups: groups, frames: frames.filter { live.contains($0.key) },
                       homes: homes.filter { live.contains($0.value) },
-                      orig: orig.filter { known.contains($0.key) }, loose: loose.filter { known.contains($0) }.sorted(),
-                      floated: floated.filter { known.contains($0) }.sorted())
+                      orig: orig.filter { known.contains($0.key) }, loose: loose.filter { known.contains($0) }.sorted())
         guard let data = try? JSONEncoder().encode(s) else { return }
         try? data.write(to: Self.stateURL, options: .atomic)
     }
