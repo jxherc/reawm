@@ -20,8 +20,10 @@ final class Tracker {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            // apps aren't ready for AX the moment they launch
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.watch(app, fresh: true) }
+            // apps aren't ready for AX the moment they launch, and slow ones take seconds
+            for delay in [0.5, 2, 5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { self?.watch(app, fresh: true) }
+            }
         }
         nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let self, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
@@ -34,6 +36,7 @@ final class Tracker {
     }
 
     private var live = false   // past the first look at every app
+    private var rejected: Set<WinID> = []   // windows add() turned away, logged once each
 
     // fresh: the app just launched, so its windows are new ones. false when it didn't answer.
     @discardableResult
@@ -53,7 +56,9 @@ final class Tracker {
         let me = Unmanaged.passUnretained(self).toOpaque()
         // window-level "destroyed" never arrives on macOS 27, the app-level one does
         for n in [kAXWindowCreatedNotification, kAXFocusedWindowChangedNotification, kAXUIElementDestroyedNotification] {
-            AXObserverAddNotification(obs, el, n as CFString, me)
+            // an app that isn't ready still gets an observer, one that never hears anything.
+            // leave it unwatched, so the next look subscribes again
+            if AXObserverAddNotification(obs, el, n as CFString, me) == .cannotComplete { return false }
         }
         CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(obs), .defaultMode)
         observers[pid] = obs
@@ -114,7 +119,14 @@ final class Tracker {
         if let w = wins[id] { return w }
         let bundle = Apps.app(pid)?.bundleIdentifier ?? ""
         let w = Win(id: id, el: el, pid: pid, bundle: bundle)
-        guard w.manageable else { return nil }
+        guard w.manageable else {
+            // a window turned away here looks just like one reawm never saw, so say why
+            if rejected.insert(id).inserted {
+                let role: String? = el.get(kAXRoleAttribute), sub: String? = el.get(kAXSubroleAttribute)
+                note("window \(id) (\(w.app?.localizedName ?? "?")) can't be managed yet: role \(role ?? "none"), subrole \(sub ?? "none")")
+            }
+            return nil
+        }
         w.resizable = w.sizeSettable
         wins[id] = w
         if let obs = observers[pid] {
@@ -144,8 +156,10 @@ final class Tracker {
         AXUIElementGetPid(el, &pid)
         switch name {
         case kAXWindowCreatedNotification:
-            // give the window a moment to settle its role and size
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.add(el, pid: pid, created: true) }
+            // give the window a moment to settle its role and size. slow apps (Electron) take longer
+            for delay in [0.15, 0.6, 1.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in self?.add(el, pid: pid, created: true) }
+            }
         case kAXFocusedWindowChangedNotification:
             // the element here is the newly focused window
             // a window we've never seen getting focus is almost always one that just opened
