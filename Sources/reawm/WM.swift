@@ -393,8 +393,8 @@ final class WM {
         // a slow app (WeChat often doesn't answer accessibility) can drop or lag the
         // move out of its parked corner, leaving the shown tab invisible with no bar.
         // place() already cleared its parked mark, so nothing else would bring it back:
-        // check once, and put it in the frame again, size and all, if it never arrived.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self] in
+        // check at 0.15s and again at 0.45s, and put it in the frame again, size and all, if it never arrived (a native app may still be animating it out of the corner at the first check).
+        for delay in [0.15, 0.45] { DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
             guard let self, !Settings.paused, !held, g.active == shownID,
                   let w = tracker.wins[shownID], !w.minimized, !w.fullscreen,
                   w.frame.map({ !self.visible($0) }) ?? true else { return }
@@ -403,7 +403,7 @@ final class WM {
             w.setFrame(f)
             glue(g)
         }
-        for id in g.hidden { if let w = tracker.wins[id] { park(w, near: f) } }
+        } for id in g.hidden { if let w = tracker.wins[id] { park(w, near: f) } }
         glue(g)
     }
 
@@ -434,7 +434,7 @@ final class WM {
         // the window server lags a moment behind our own moves, so a fresh park can still look visible.
         // App Exposé lists a window where its thumbnail is: only where the app says it is counts.
         guard tear == nil, let f, visible(f), Date() >= quietUntil, let w = tracker.wins[id], !w.fullscreen,
-              !parked.contains(id) || Date().timeIntervalSince(parkedAt[id] ?? .distantPast) > 1,
+              !parked.contains(id) || Date().timeIntervalSince(parkedAt[id] ?? .distantPast) > 2,
               w.frame.map(visible) ?? false else { return }
         if Apps.front == w.pid {
             note("hidden tab \(id) came back on screen, showing it")
@@ -970,15 +970,15 @@ final class WM {
 
     // MARK: putting windows in place
 
-    func place(_ w: Win, _ r: CGRect) {
+    func place(_ w: Win, _ r: CGRect) { let wasParked = parked.contains(w.id)
         parked.remove(w.id)
         if w.fullscreen { return }
         guard let f = w.frame else { w.setFrame(r); return }
         let sameSize = abs(f.width - r.width) < 1 && abs(f.height - r.height) < 1
         if sameSize, abs(f.minX - r.minX) < 1, abs(f.minY - r.minY) < 1 { return }
         // hidden tabs keep the bar's size, so showing one is only a move: resizing makes
-        // big windows lay themselves out again, which is the slow part
-        if sameSize { w.move(to: r.origin) } else { w.setFrame(r) }
+        // big windows lay themselves out again, which is the slow part. a parked window is the exception: a bare move lets native apps animate it back from the corner (the flash), so it always gets a full setFrame
+        if sameSize, !wasParked { w.move(to: r.origin) } else { w.setFrame(r) }
     }
 
     // out of sight: past the bottom corner of its display with one point showing.
