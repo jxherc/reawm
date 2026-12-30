@@ -20,8 +20,15 @@ final class Tracker {
         let nc = NSWorkspace.shared.notificationCenter
         nc.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
-            // apps aren't ready for AX the moment they launch
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { self?.watch(app, fresh: true) }
+            // apps aren't ready for AX the moment they launch; one look at +0.5 s
+            // misses slow starters, and nothing would ask again until a window
+            // happened to be noticed on screen
+            for delay in [0.5, 2.0, 5.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, observers[app.processIdentifier] == nil else { return }
+                    watch(app, fresh: true)
+                }
+            }
         }
         nc.addObserver(forName: NSWorkspace.didTerminateApplicationNotification, object: nil, queue: .main) { [weak self] n in
             guard let self, let app = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication else { return }
@@ -91,6 +98,7 @@ final class Tracker {
     // when we first looked can come back with no windows, and nothing tells us later.
     // an app that doesn't answer (wechat often doesn't) held the main thread for the whole
     // timeout on every ask, every 3 s, so it's asked less and less often, up to every 10 minutes
+    private var rejected: Set<WinID> = []   // windows add() turned away, logged once each
     private var lastLook: [pid_t: Date] = [:]
     private var lookWait: [pid_t: TimeInterval] = [:]
     func look(_ pid: pid_t) {
@@ -105,7 +113,7 @@ final class Tracker {
         } else {
             answered = scan(pid, fresh: true)
         }
-        lookWait[pid] = answered ? 3 : min(wait * 4, 600)
+        lookWait[pid] = answered ? 3 : min(wait * 4, 120)
     }
 
     @discardableResult
@@ -114,7 +122,17 @@ final class Tracker {
         if let w = wins[id] { return w }
         let bundle = Apps.app(pid)?.bundleIdentifier ?? ""
         let w = Win(id: id, el: el, pid: pid, bundle: bundle)
-        guard w.manageable else { return nil }
+        guard w.manageable else {
+            // say why once: a silently rejected window looks exactly like one
+            // reawm never saw, which made this undebuggable from the log
+            if rejected.insert(id).inserted {
+                let role: String? = el.get(kAXRoleAttribute)
+                let sub: String? = el.get(kAXSubroleAttribute)
+                note("window \(id) (\(Apps.app(pid)?.localizedName ?? "?")) not manageable yet: role \(role ?? "none") subrole \(sub ?? "none")")
+            }
+            return nil
+        }
+        rejected.remove(id)
         w.resizable = w.sizeSettable
         wins[id] = w
         if let obs = observers[pid] {
@@ -144,13 +162,21 @@ final class Tracker {
         AXUIElementGetPid(el, &pid)
         switch name {
         case kAXWindowCreatedNotification:
-            // give the window a moment to settle its role and size
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in self?.add(el, pid: pid, created: true) }
+            // give the window a moment to settle its role and size; a slow app
+            // (Electron) may not be manageable at the first look, so ask again
+            for delay in [0.15, 0.6, 1.5, 4.0] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    guard let self, let id = el.winID, wins[id] == nil else { return }
+                    add(el, pid: pid, created: true)
+                }
+            }
         case kAXFocusedWindowChangedNotification:
             // the element here is the newly focused window
             // a window we've never seen getting focus is almost always one that just opened
             if let w = win(for: el, pid: pid) ?? add(el, pid: pid, created: live) {
                 onEvent?(.focused, w)
+            } else {
+                scan(pid, fresh: live)   // focused but not manageable yet: ask the app for all its windows
             }
         case kAXUIElementDestroyedNotification:
             if let w = win(for: el, pid: pid) {
