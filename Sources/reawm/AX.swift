@@ -96,10 +96,8 @@ final class Win {
         return CGRect(origin: p, size: s)
     }
 
-    // native AppKit apps (Safari, Finder) animate AX position/size sets when
-    // AXEnhancedUserInterface is on: the window visibly slides/shrinks to its
-    // parked corner and springs back on tab switch instead of jumping.
-    // window managers turn it off for the move and restore it after.
+    // Safari and Finder animate moves made through accessibility while AXEnhancedUserInterface is
+    // on: a tab slides out of its corner instead of just being there
     private func withoutAnimation(_ body: () -> Void) {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 1)
