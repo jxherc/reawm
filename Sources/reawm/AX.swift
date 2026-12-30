@@ -96,7 +96,7 @@ final class Win {
         return CGRect(origin: p, size: s)
     }
 
-    func setFrame(_ r: CGRect) {
+    private func withoutEnhancedUI(_ body: () -> Void) { let app = AXUIElementCreateApplication(pid); let was: Bool = app.get("AXEnhancedUserInterface") ?? false; if was { app.set("AXEnhancedUserInterface", kCFBooleanFalse) }; defer { if was { app.set("AXEnhancedUserInterface", kCFBooleanTrue) } }; body() } func setFrame(_ r: CGRect) { withoutEnhancedUI { setFrameNow(r) } } private func setFrameNow(_ r: CGRect) {
         // round, don't use .integral: that grows the size when the origin is fractional
         let r = CGRect(x: r.minX.rounded(), y: r.minY.rounded(), width: r.width.rounded(), height: r.height.rounded())
         placed = r
@@ -108,7 +108,7 @@ final class Win {
         if let sv = AXValueCreate(.cgSize, &s) { el.set(kAXSizeAttribute, sv) }
     }
 
-    func move(to p: CGPoint) {
+    func move(to p: CGPoint) { withoutEnhancedUI { moveNow(to: p) } } private func moveNow(to p: CGPoint) {
         var p = p
         if let pv = AXValueCreate(.cgPoint, &p) { el.set(kAXPositionAttribute, pv) }
         placed = frame
