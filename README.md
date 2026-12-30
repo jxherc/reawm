@@ -36,7 +36,7 @@ the menu bar icon has the rest: the bar on the top, left or right, which display
 
 macOS can't hide a single window of an app, so reawm moves hidden tabs past the bottom corner of the screen with one point left showing. quitting or pausing puts every window back where it was before it joined a bar.
 
-windows that can't go full screen, like System Settings or Calculator, stay out of the bars and open on top the normal way. you can still drag a resizable one onto a bar yourself.
+windows that can't go full screen, like System Settings or Calculator, stay out of the bars and open on top the normal way. you can still drag one onto a bar yourself: if it can't take the bar's size, it keeps its own.
 
 ## build
 
