@@ -96,21 +96,38 @@ final class Win {
         return CGRect(origin: p, size: s)
     }
 
-    private func withoutEnhancedUI(_ body: () -> Void) { let app = AXUIElementCreateApplication(pid); let was: Bool = app.get("AXEnhancedUserInterface") ?? false; if was { app.set("AXEnhancedUserInterface", kCFBooleanFalse) }; defer { if was { app.set("AXEnhancedUserInterface", kCFBooleanTrue) } }; body() } func setFrame(_ r: CGRect) { withoutEnhancedUI { setFrameNow(r) } } private func setFrameNow(_ r: CGRect) {
+    // native AppKit apps (Safari, Finder) animate AX position/size sets when
+    // AXEnhancedUserInterface is on: the window visibly slides/shrinks to its
+    // parked corner and springs back on tab switch instead of jumping.
+    // window managers turn it off for the move and restore it after.
+    private func withoutAnimation(_ body: () -> Void) {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 1)
+        let enhanced: Bool = app.get("AXEnhancedUserInterface") ?? false
+        if enhanced { app.set("AXEnhancedUserInterface", kCFBooleanFalse) }
+        body()
+        if enhanced { app.set("AXEnhancedUserInterface", kCFBooleanTrue) }
+    }
+
+    func setFrame(_ r: CGRect) {
         // round, don't use .integral: that grows the size when the origin is fractional
         let r = CGRect(x: r.minX.rounded(), y: r.minY.rounded(), width: r.width.rounded(), height: r.height.rounded())
         placed = r
         var p = r.origin, s = r.size
         // size, move, size again: apps clamp size to the screen they're on, so the
         // first size can be wrong when crossing displays
-        if let sv = AXValueCreate(.cgSize, &s) { el.set(kAXSizeAttribute, sv) }
-        if let pv = AXValueCreate(.cgPoint, &p) { el.set(kAXPositionAttribute, pv) }
-        if let sv = AXValueCreate(.cgSize, &s) { el.set(kAXSizeAttribute, sv) }
+        withoutAnimation {
+            if let sv = AXValueCreate(.cgSize, &s) { el.set(kAXSizeAttribute, sv) }
+            if let pv = AXValueCreate(.cgPoint, &p) { el.set(kAXPositionAttribute, pv) }
+            if let sv = AXValueCreate(.cgSize, &s) { el.set(kAXSizeAttribute, sv) }
+        }
     }
 
-    func move(to p: CGPoint) { withoutEnhancedUI { moveNow(to: p) } } private func moveNow(to p: CGPoint) {
+    func move(to p: CGPoint) {
         var p = p
-        if let pv = AXValueCreate(.cgPoint, &p) { el.set(kAXPositionAttribute, pv) }
+        withoutAnimation {
+            if let pv = AXValueCreate(.cgPoint, &p) { el.set(kAXPositionAttribute, pv) }
+        }
         placed = frame
     }
 
