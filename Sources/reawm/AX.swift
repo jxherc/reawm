@@ -163,6 +163,8 @@ final class Win {
     // a window that can go full screen takes any size. settings panes and fixed tool
     // windows have no (or a disabled) full screen button, so they stay out of bars.
     var dynamic: Bool {
+        // a window can say no to this while it's still opening
+        if !resizable { resizable = sizeSettable }
         guard resizable, let b: AXUIElement = el.get(kAXFullScreenButtonAttribute) else { return false }
         let on: Bool? = b.get(kAXEnabledAttribute)
         return on ?? false
