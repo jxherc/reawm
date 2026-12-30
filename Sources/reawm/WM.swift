@@ -375,8 +375,13 @@ final class WM {
     func show(_ g: Group, at forced: CGRect? = nil) {
         guard let a = tracker.wins[g.active] else { return }
         let live = parked.contains(a.id) ? nil : a.frame.flatMap { visible($0) ? $0 : nil }
-        guard let f = forced ?? live ?? frames[g.id] ?? a.frame else { return }
+        guard let raw = forced ?? live ?? frames[g.id] ?? a.frame else { return }
+        // straight below the bar, so it doesn't need a push afterwards
+        let f = roomy(raw)
         frames[g.id] = f
+        // back under the bar at this size, it took the size but not the move
+        pushes[a.id] = Push(sizes: [f.size])
+        vanishedTries[a.id] = nil
         place(a, f)
         lastShown[a.id] = Date()
         accepted[g.id] = nil
@@ -384,6 +389,20 @@ final class WM {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
             guard let self, g.active == shownID, let r = tracker.wins[shownID]?.frame else { return }
             accepted[g.id] = r
+        }
+        // a slow app (WeChat) can drop the move out of the corner, and nothing else brings the
+        // window back: its parked mark is already gone. early, so it isn't seen sitting there,
+        // and again for apps that take longer
+        for delay in [0.15, 0.45] {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                guard let self, !Settings.paused, !held, g.active == shownID,
+                      let w = tracker.wins[shownID], !w.minimized, !w.fullscreen,
+                      w.frame.map({ !self.visible($0) }) ?? true else { return }
+                note("shown tab \(shownID) never arrived, placing it again")
+                quietUntil = Date().addingTimeInterval(0.35)
+                w.setFrame(f)
+                glue(g)
+            }
         }
         for id in g.hidden { if let w = tracker.wins[id] { park(w, near: f) } }
         glue(g)
@@ -416,7 +435,7 @@ final class WM {
         // the window server lags a moment behind our own moves, so a fresh park can still look visible.
         // App Exposé lists a window where its thumbnail is: only where the app says it is counts.
         guard tear == nil, let f, visible(f), Date() >= quietUntil, let w = tracker.wins[id], !w.fullscreen,
-              !parked.contains(id) || Date().timeIntervalSince(parkedAt[id] ?? .distantPast) > 1,
+              !parked.contains(id) || Date().timeIntervalSince(parkedAt[id] ?? .distantPast) > 2,
               w.frame.map(visible) ?? false else { return }
         if Apps.front == w.pid {
             note("hidden tab \(id) came back on screen, showing it")
@@ -494,18 +513,70 @@ final class WM {
     // once the window stops changing (a zoom animates through many frames), push it
     // back under the bar
     private var clampWork: [WinID: DispatchWorkItem] = [:]
+    // the pushes since a window was shown or last stayed under the bar
+    private struct Push {
+        var count = 0
+        var sizes: [CGSize] = []   // what the last push asked for, and what the app made of it
+        var still: (f: CGRect, since: Date)?
+        var late: CGRect?          // where it was before the last try
+        var clear: Date?           // out of the bar's space since
+    }
+    private var pushes: [WinID: Push] = [:]
     func clampSoon(_ w: Win) {
         clampWork[w.id]?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !windowDrag, groups.group(of: w.id)?.active == w.id, !w.fullscreen, let f = w.frame, !covers(f) else { return }
-            let r = roomy(f)
-            guard r != f else { return }
-            note("pushed \(w.id) back under the bar")
+            guard roomy(f) != f else { return }
+            func near(_ a: CGSize, _ b: CGSize) -> Bool { abs(a.width - b.width) < 2 && abs(a.height - b.height) < 2 }
+            var p = pushes[w.id] ?? Push()
+            if let late = p.late {
+                if near(late.size, f.size), hypot(late.minX - f.minX, late.minY - f.minY) < 2 { return }
+                p = Push()   // someone put it somewhere else since
+            }
+            // a few tiling shortcuts in a row look the same as a window that won't stay put, so
+            // after three pushes wait until it holds still, try once more, then leave it there
+            if p.count == 3 {
+                guard let still = p.still, still.f == f else {
+                    p.still = (f, Date())
+                    pushes[w.id] = p
+                    return
+                }
+                guard Date().timeIntervalSince(still.since) > 1 else { return }
+                note("\(w.id) keeps coming back at \(f), pushing it one last time")
+                p.late = f
+            }
+            // shrinking keeps a tiled window's far edge off its neighbour. if it took the last
+            // size and still came back, only move it, or it loses a bar's height every time
+            let r = p.sizes.contains { near($0, f.size) } ? movedUnderBar(f) : roomy(f)
+            note("pushed \(w.id) back under the bar from \(f) to \(r)")
             w.setFrame(r)
+            p.count += 1
+            p.clear = nil
+            p.sizes = [r.size]
+            // Terminal rounds to whole rows, a video player keeps its shape
+            if let got = w.frame?.size, got != f.size { p.sizes.append(got) }
+            pushes[w.id] = p
             if let g = groups.group(of: w.id) { frames[g.id] = r; strips[g.id]?.move(stripRect(r)) }
         }
         clampWork[w.id] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    // clear of the bar at the size it has
+    func movedUnderBar(_ f: CGRect) -> CGRect {
+        guard let d = Display.at(CGPoint(x: f.midX, y: f.midY)) else { return f }
+        let v = d.visible, g = Self.stripGap
+        switch Settings.side {
+        case .top:
+            let top = v.minY + Settings.stripHeight + g
+            return f.minY < top ? CGRect(x: f.minX, y: top, width: f.width, height: f.height) : f
+        case .left:
+            let left = v.minX + Settings.sideWidth + g
+            return f.minX < left ? CGRect(x: left, y: f.minY, width: f.width, height: f.height) : f
+        case .right:
+            let right = v.maxX - Settings.sideWidth - g
+            return f.maxX > right ? CGRect(x: right - f.width, y: f.minY, width: f.width, height: f.height) : f
+        }
     }
 
     // cheap pass for every group: follow moves, hide strips whose window went away
@@ -543,7 +614,9 @@ final class WM {
                 // full screen also leaves this Space, before macOS marks the window full screen.
                 // a sliver is mostly off screen: a tab that went full screen while tucked away
                 // is listed on its own Space, and isn't one.
-                if !parked.contains(g.active), g.hidden.contains(where: { parked.contains($0) && !(live[$0].map(visible) ?? true) }) {
+                // right after our own switch the shown tab may still be on its way out of
+                // its parked corner, so don't start counting it as gone until then
+                if Date() >= quietUntil, !parked.contains(g.active), g.hidden.contains(where: { parked.contains($0) && !(live[$0].map(visible) ?? true) }) {
                     if let since = missingSince[g.id] {
                         if Date().timeIntervalSince(since) > 0.6 {
                             missingSince[g.id] = nil
@@ -590,6 +663,16 @@ final class WM {
                 }
             } else {
                 seen[g.id] = (r, Date())
+            }
+            if roomy(r) == r {
+                vanishedTries[g.active] = nil
+                if let since = pushes[g.active]?.clear {
+                    if Date().timeIntervalSince(since) > 1 { pushes[g.active] = nil }
+                } else {
+                    pushes[g.active]?.clear = Date()
+                }
+            } else {
+                pushes[g.active]?.clear = nil
             }
             s.move(stripRect(roomy(r)))
             // re-stacking costs WindowServer even when nothing changes (about 5 % per bar at this
@@ -638,9 +721,24 @@ final class WM {
     // never hear it closed. the shown tab disappearing without a minimize or ⌘H counts
     // as closed: the tab you came from shows, and if the app brings that window back
     // it rejoins this bar.
+    private var vanishedTries: [WinID: Int] = [:]
     func vanished(_ g: Group) {
         guard Date() >= quietUntil, tear == nil, !windowDrag, let a = tracker.wins[g.active],
               !a.minimized, !a.fullscreen, !(a.app?.isHidden ?? false) else { return }
+        // still in its corner: the app dropped our move, it didn't close. a few more tries first
+        if let f = a.frame, !visible(f), let home = frames[g.id] {
+            let tries = (vanishedTries[a.id] ?? 0) + 1
+            vanishedTries[a.id] = tries
+            if tries <= 3 {
+                note("shown tab \(a.id) is still parked, placing it again (try \(tries))")
+                quietUntil = Date().addingTimeInterval(0.35)
+                a.setFrame(home)
+                glue(g)
+                return
+            }
+            note("shown tab \(a.id) never took the move after 3 tries, showing the tab before it")
+            vanishedTries[a.id] = nil
+        }
         note("\(a.id) (\(a.app?.localizedName ?? "?")) went away, showing the tab before it")
         groups.remove(a.id)
         settle(g, shownLeft: true)
@@ -951,7 +1049,8 @@ final class WM {
         w.move(to: p)
     }
 
-    // leave room for the bar between the window and the screen edge
+    // leave room for the bar between the window and the screen edge. the far edge stays where it
+    // is: moving the window instead would cover the one tiled next to it
     func roomy(_ f: CGRect) -> CGRect {
         guard let d = Display.at(CGPoint(x: f.midX, y: f.midY)) else { return f }
         let v = d.visible, g = Self.stripGap

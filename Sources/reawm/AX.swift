@@ -96,6 +96,17 @@ final class Win {
         return CGRect(origin: p, size: s)
     }
 
+    // Safari and Finder animate moves made through accessibility while AXEnhancedUserInterface is
+    // on: a tab slides out of its corner instead of just being there
+    private func withoutAnimation(_ body: () -> Void) {
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 1)
+        let enhanced: Bool = app.get("AXEnhancedUserInterface") ?? false
+        if enhanced { app.set("AXEnhancedUserInterface", kCFBooleanFalse) }
+        body()
+        if enhanced { app.set("AXEnhancedUserInterface", kCFBooleanTrue) }
+    }
+
     func setFrame(_ r: CGRect) {
         // round, don't use .integral: that grows the size when the origin is fractional
         let r = CGRect(x: r.minX.rounded(), y: r.minY.rounded(), width: r.width.rounded(), height: r.height.rounded())
@@ -103,14 +114,18 @@ final class Win {
         var p = r.origin, s = r.size
         // size, move, size again: apps clamp size to the screen they're on, so the
         // first size can be wrong when crossing displays
-        if let sv = AXValueCreate(.cgSize, &s) { el.set(kAXSizeAttribute, sv) }
-        if let pv = AXValueCreate(.cgPoint, &p) { el.set(kAXPositionAttribute, pv) }
-        if let sv = AXValueCreate(.cgSize, &s) { el.set(kAXSizeAttribute, sv) }
+        withoutAnimation {
+            if let sv = AXValueCreate(.cgSize, &s) { el.set(kAXSizeAttribute, sv) }
+            if let pv = AXValueCreate(.cgPoint, &p) { el.set(kAXPositionAttribute, pv) }
+            if let sv = AXValueCreate(.cgSize, &s) { el.set(kAXSizeAttribute, sv) }
+        }
     }
 
     func move(to p: CGPoint) {
         var p = p
-        if let pv = AXValueCreate(.cgPoint, &p) { el.set(kAXPositionAttribute, pv) }
+        withoutAnimation {
+            if let pv = AXValueCreate(.cgPoint, &p) { el.set(kAXPositionAttribute, pv) }
+        }
         placed = frame
     }
 
