@@ -34,6 +34,7 @@ final class WM {
     private var cameFrom: [UUID: WinID] = [:]   // the tab shown before the current one, per group
     private var lastShown: [WinID: Date] = [:]
     private var unfit: Set<WinID> = []            // can't be resized freely; tried again after a restart
+    private var own: [WinID: CGRect] = [:]        // put into a bar by hand but can't take its size: where it shows instead
     private var accepted: [UUID: CGRect] = [:]    // what the shown window made of the group frame
     private var returnTo: [WinID: WinID] = [:]    // a vanished tab -> a window of the bar it left
     private var seen: [UUID: (f: CGRect, since: Date)] = [:]   // shown window's frame and how long it's held
@@ -379,10 +380,14 @@ final class WM {
     func show(_ g: Group, at forced: CGRect? = nil) {
         guard let a = tracker.wins[g.active] else { return }
         let live = parked.contains(a.id) ? nil : a.frame.flatMap { visible($0) ? $0 : nil }
-        guard let raw = forced ?? live ?? frames[g.id] ?? a.frame else { return }
+        guard let raw = forced ?? (own[a.id] == nil ? live : nil) ?? frames[g.id] ?? a.frame else { return }
         // straight below the bar, so it doesn't need a push afterwards
-        let f = roomy(raw)
+        var f = roomy(raw)
         frames[g.id] = f
+        if let o = own[a.id] {   // the bar's frame stays what the other tabs use
+            f = movedUnderBar(visible(o) ? o : CGRect(origin: f.origin, size: o.size))
+            own[a.id] = f
+        }
         // back under the bar at this size, it took the size but not the move
         pushes[a.id] = Push(sizes: [f.size])
         vanishedTries[a.id] = nil
@@ -459,7 +464,7 @@ final class WM {
             strips[g.id] = nil
             frames[g.id] = nil
             if let last = g.wins.first, let w = tracker.wins[last] {
-                if parked.contains(last), let f { place(w, f) }
+                if parked.contains(last), let f { place(w, own[last] ?? f) }
                 // it's the only window left of that bar, so it gets the keyboard too
                 if shownLeft {
                     quietUntil = Date().addingTimeInterval(0.35)
@@ -551,7 +556,7 @@ final class WM {
             }
             // shrinking keeps a tiled window's far edge off its neighbour. if it took the last
             // size and still came back, only move it, or it loses a bar's height every time
-            let r = p.sizes.contains { near($0, f.size) } ? movedUnderBar(f) : roomy(f)
+            let r = own[w.id] != nil || p.sizes.contains { near($0, f.size) } ? movedUnderBar(f) : roomy(f)
             note("pushed \(w.id) back under the bar from \(f) to \(r)")
             w.setFrame(r)
             p.count += 1
@@ -560,10 +565,15 @@ final class WM {
             // Terminal rounds to whole rows, a video player keeps its shape
             if let got = w.frame?.size, got != f.size { p.sizes.append(got) }
             pushes[w.id] = p
-            if let g = groups.group(of: w.id) { frames[g.id] = r; strips[g.id]?.move(stripRect(r)) }
+            if let g = groups.group(of: w.id) { keep(r, g); strips[g.id]?.move(stripRect(r)) }
         }
         clampWork[w.id] = work
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12, execute: work)
+    }
+
+    // the shown tab is at r from now on, and the other tabs with it unless it has a size of its own
+    func keep(_ r: CGRect, _ g: Group) {
+        if own[g.active] != nil { own[g.active] = r } else { frames[g.id] = r }
     }
 
     // clear of the bar at the size it has
@@ -665,7 +675,7 @@ final class WM {
                 // long as it's open: a size only counts if the app has the window at it too
                 if Date().timeIntervalSince(sn.since) > 1, let a = tracker.wins[g.active]?.frame,
                    abs(a.width - r.width) < 2, abs(a.height - r.height) < 2 {
-                    frames[g.id] = r
+                    keep(r, g)
                     accepted[g.id] = r
                 }
             } else {
@@ -739,7 +749,7 @@ final class WM {
             if tries <= 3 {
                 note("shown tab \(a.id) is still parked, placing it again (try \(tries))")
                 quietUntil = Date().addingTimeInterval(0.35)
-                a.setFrame(home)
+                a.setFrame(own[a.id] ?? home)
                 glue(g)
                 return
             }
@@ -782,7 +792,7 @@ final class WM {
         guard tracker.wins[partner] != nil else { return }
         note("\(w.id) (\(w.app?.localizedName ?? "?")) came back, rejoins its bar")
         let t = groups.group(of: partner)?.active ?? partner
-        join(w, Target(win: t, index: nil, rect: .zero))
+        join(w, Target(win: t, index: nil, rect: .zero), byHand: false)
     }
 
     // the window server still has this window, on screen or not
@@ -885,7 +895,7 @@ final class WM {
             }
             // a grouped window's title bar moves the whole group, it doesn't join anything,
             // unless ⌥⌘ is pulling it out: then it can land on another bar
-            if g.moving, g.win.resizable, groups.group(of: g.win.id) == nil || g.pulling, !Settings.excluded.contains(g.win.bundle) {
+            if g.moving, groups.group(of: g.win.id) == nil || g.pulling, !Settings.excluded.contains(g.win.bundle) {
                 aim(p, dragging: g.win.id)
             }
             grab = g
@@ -902,12 +912,9 @@ final class WM {
             } else if pulled {
                 g.win.focus()
             } else if g.moving || g.resizing, let gr = groups.group(of: g.win.id), gr.active == g.win.id, let f = g.win.frame, f != g.start {
-                if roomy(f) != f {
-                    show(gr, at: roomy(f))
-                } else {
-                    frames[gr.id] = f
-                    glue(gr)
-                }
+                let r = own[g.win.id] != nil ? movedUnderBar(f) : roomy(f)
+                keep(r, gr)
+                if r != f { show(gr, at: frames[gr.id]) } else { glue(gr) }
             }
             return (nil, g.pulling ? pullKeys : [])
         case .lost:
@@ -930,7 +937,7 @@ final class WM {
                 return Target(win: g.active, index: min(slot, g.wins.count), rect: f.union(stripRect(f)))
             }
             // something else is on top here
-            guard let t = tracker.wins[id], t.resizable, !parked.contains(id), !Settings.excluded.contains(t.bundle),
+            guard let t = tracker.wins[id], t.resizable || own[id] != nil, !parked.contains(id), !Settings.excluded.contains(t.bundle),
                   p.y <= r.minY + Settings.titleBand else { return nil }
             return Target(win: id, index: nil, rect: r.union(stripRect(r)))
         }
@@ -970,7 +977,8 @@ final class WM {
         return armed
     }
 
-    func join(_ w: Win, _ t: Target) {
+    // byHand: dropped on a bar or sent there with a shortcut, so it stays even if it can't take the bar's size
+    func join(_ w: Win, _ t: Target, byHand: Bool = true) {
         guard let tw = tracker.wins[t.win] else { return }
         let old = groups.group(of: t.win).flatMap { frames[$0.id] }
         remember(w)
@@ -980,7 +988,12 @@ final class WM {
         if let before, before.active != w.id { cameFrom[before.id] = before.active }
         guard let f0 = old ?? tw.frame, let g = groups.join(w.id, onto: t.win, at: t.index) else { return }
         if before == nil { cameFrom[g.id] = t.win }
+        if byHand { own[w.id] = nil }
         show(g, at: roomy(f0))
+        // until checkFitSoon() sees it at the bar's size
+        if byHand, let b = frames[g.id], let r = w.frame, r.size != b.size {
+            own[w.id] = CGRect(origin: b.origin, size: orig[w.id]?.size ?? r.size)
+        }
         w.focus()
         checkFitSoon([w.id, tw.id], g)
         changed()
@@ -994,17 +1007,19 @@ final class WM {
         groups.remove(w.id)
         loose.insert(w.id)
         orig[w.id] = nil
+        own[w.id] = nil
         settle(g, shownLeft: shown)
     }
 
     // pull a tab out of its group; it follows the mouse until let go
     func tearOff(_ id: WinID) {
         guard let g = groups.group(of: id), let w = tracker.wins[id] else { return }
-        let f = frames[g.id] ?? w.frame ?? CGRect(x: 0, y: 0, width: 800, height: 600)
+        let f = own[id] ?? frames[g.id] ?? w.frame ?? CGRect(x: 0, y: 0, width: 800, height: 600)
         let shown = g.active == id
         groups.remove(id)
         loose.insert(id)
         orig[id] = nil
+        own[id] = nil
         settle(g, shownLeft: shown)
         let p = Display.mouse
         let grip = CGPoint(x: min(f.width / 2, 160), y: 14)
@@ -1196,7 +1211,7 @@ final class WM {
     func why(_ id: WinID) {
         guard let w = tracker.wins[id] else { note("why \(id): not tracked (its app didn't list it)"); return }
         let f = w.frame
-        note("why \(id) (\(w.app?.localizedName ?? "?")): group \(groups.group(of: id) != nil) loose \(loose.contains(id)) parked \(parked.contains(id)) unfit \(unfit.contains(id)) excluded \(Settings.excluded.contains(w.bundle)) dynamic \(w.dynamic) minimized \(w.minimized) fullscreen \(w.fullscreen) on screen \(isOnScreen(id)) frame \(f.map { "\($0)" } ?? "none") visible \(f.map(visible) ?? false) stranded \(f.flatMap(stranded) != nil) tabbed display \(f.flatMap { Display.at(CGPoint(x: $0.midX, y: $0.midY)) }?.tabbed ?? false) eligible \(eligible(w))")
+        note("why \(id) (\(w.app?.localizedName ?? "?")): group \(groups.group(of: id) != nil) loose \(loose.contains(id)) parked \(parked.contains(id)) unfit \(unfit.contains(id)) own size \(own[id] != nil) excluded \(Settings.excluded.contains(w.bundle)) dynamic \(w.dynamic) minimized \(w.minimized) fullscreen \(w.fullscreen) on screen \(isOnScreen(id)) frame \(f.map { "\($0)" } ?? "none") visible \(f.map(visible) ?? false) stranded \(f.flatMap(stranded) != nil) tabbed display \(f.flatMap { Display.at(CGPoint(x: $0.midX, y: $0.midY)) }?.tabbed ?? false) eligible \(eligible(w))")
     }
 
     // ⌥⌘1-9: move a tab to that spot in its bar (9 is the end). a floating window
@@ -1209,7 +1224,7 @@ final class WM {
             changed()
             return
         }
-        guard w.resizable, !Settings.excluded.contains(w.bundle), let f = w.frame,
+        guard !Settings.excluded.contains(w.bundle), let f = w.frame,
               let d = Display.at(CGPoint(x: f.midX, y: f.midY)),
               let g = home(homeKey(d)) ?? currentGroup() else { return }
         loose.remove(w.id)
@@ -1268,7 +1283,7 @@ final class WM {
             let f = frames[g.id]
             for id in g.wins {
                 guard let w = tracker.wins[id] else { continue }
-                if let o = orig[id], visible(o) { place(w, o) } else if parked.contains(id), let f { place(w, f) }
+                if let o = orig[id], visible(o) { place(w, o) } else if parked.contains(id), let f { place(w, own[id] ?? f) }
             }
             strips[g.id]?.orderOut(nil)
         }
@@ -1281,6 +1296,7 @@ final class WM {
         frames.removeAll()
         homes.removeAll()
         orig.removeAll()
+        own.removeAll()
         loose.removeAll()
         late.removeAll()   // one of these joining later would pull every other window back in
         changed()
@@ -1310,8 +1326,9 @@ final class WM {
         let f = frames[g.id]
         for id in g.wins {
             guard let w = tracker.wins[id] else { continue }
-            if let o = orig[id], visible(o) { place(w, o) } else if let f { place(w, f) }
+            if let o = orig[id], visible(o) { place(w, o) } else if let f { place(w, own[id] ?? f) }
             orig[id] = nil
+            own[id] = nil
         }
         g.wins.forEach { groups.remove($0) }
         strips[g.id]?.orderOut(nil)
@@ -1337,8 +1354,9 @@ final class WM {
             guard let g = groups.group(of: w.id) else { continue }
             let shown = g.active == w.id
             groups.remove(w.id)
-            if let o = orig[w.id], visible(o) { place(w, o) } else if let f = frames[g.id] { place(w, f) }
+            if let o = orig[w.id], visible(o) { place(w, o) } else if let f = frames[g.id] { place(w, own[w.id] ?? f) }
             orig[w.id] = nil
+            own[w.id] = nil
             settle(g, shownLeft: shown)
         }
     }
@@ -1514,7 +1532,8 @@ final class WM {
     }
 
     // windows that can't take the bar's size (fixed-size settings windows and the
-    // like) don't belong in a bar: they go back where they were and stay out
+    // like) don't belong in a bar: they go back where they were and stay out.
+    // ones put in by hand stay, at the size they came with
     func checkFitSoon(_ ids: [WinID], _ g: Group, last: Bool = false) {
         DispatchQueue.main.asyncAfter(deadline: .now() + (last ? 1.5 : 0.3)) { [weak self] in
             guard let self, let f = frames[g.id] else { return }
@@ -1526,9 +1545,14 @@ final class WM {
                 let before = orig[id]?.size ?? r.size
                 let wide = abs(r.width - f.width) <= 40 || abs(r.width - before.width) > 40
                 let tall = abs(r.height - f.height) <= 40 || abs(r.height - before.height) > 40
-                if wide && tall { continue }
-                // a slow app may still be on its way to that size
-                if !last { checkFitSoon([id], g, last: true); continue }
+                if wide && tall { own[id] = nil; continue }
+                // it hasn't changed at all: a slow app may still be on its way to that size
+                if !last, abs(r.width - before.width) < 2, abs(r.height - before.height) < 2 { checkFitSoon([id], g, last: true); continue }
+                if own[id] != nil {
+                    note("\(id) (\(w.app?.localizedName ?? "?")) can't be \(Int(f.width))x\(Int(f.height)), keeps its own size in the bar")
+                    if g.active == id { show(g) }
+                    continue
+                }
                 note("\(id) (\(w.app?.localizedName ?? "?")) can't be \(Int(f.width))x\(Int(f.height)), stays out of the bar")
                 let shown = g.active == id
                 groups.remove(id)
@@ -1548,6 +1572,7 @@ final class WM {
         var homes: [String: UUID]?
         var orig: [WinID: CGRect]?
         var loose: [WinID]?
+        var own: [WinID: CGRect]?
     }
 
     static var stateURL: URL {
@@ -1564,6 +1589,7 @@ final class WM {
         homes = s.homes ?? [:]
         orig = s.orig ?? [:]
         loose = Set(s.loose ?? [])
+        own = s.own ?? [:]
     }
 
     func changed() {
@@ -1581,7 +1607,8 @@ final class WM {
         let known = existing()
         let s = State(groups: groups, frames: frames.filter { live.contains($0.key) },
                       homes: homes.filter { live.contains($0.value) },
-                      orig: orig.filter { known.contains($0.key) }, loose: loose.filter { known.contains($0) }.sorted())
+                      orig: orig.filter { known.contains($0.key) }, loose: loose.filter { known.contains($0) }.sorted(),
+                      own: own.filter { known.contains($0.key) })
         guard let data = try? JSONEncoder().encode(s) else { return }
         try? data.write(to: Self.stateURL, options: .atomic)
     }
